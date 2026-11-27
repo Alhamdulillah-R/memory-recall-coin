@@ -192,6 +192,12 @@ func (c Config) Validate() error {
 		}
 
 		return nil
+	case "eval":
+		if c.DatabaseURL == "" {
+			return errors.New("MEMORY_DATABASE_URL is required")
+		}
+
+		return nil
 	case "version":
 		return nil
 	default:

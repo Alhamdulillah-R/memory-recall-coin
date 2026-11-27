@@ -31,9 +31,12 @@ flowchart LR
 | `memory-recall-coin mcp` | 本地 stdio MCP bridge；无参数时也是此模式 |
 | `memory-recall-coin serve` | 中央 authenticated HTTP RPC service |
 | `memory-recall-coin migrate` | 单独执行 PostgreSQL migration |
+| `memory-recall-coin eval [-cases eval/recall-cases.json] [-out report.json]` | 直连数据库跑检索评测集，打印 hit@1/3/10、recall@10、MRR |
 | `memory-recall-coin version` | 输出 version、revision 和 build time |
 
 `serve` 启动时也会执行 idempotent migration。
+
+`eval` 用 `memory_recall` 的参数（hybrid、all_devices、memory 与 source_chunk 一起召回）作答，只按 curated memory 计分；需要 `MEMORY_DATABASE_URL` 和 embedding 相关环境变量，会对目标库执行 migration，所以对快照副本跑，不要直接对生产库跑。题目格式是 `{"id", "query", "namespaces"?, "relevant": [memory id...]}`，改检索打分前后各跑一次比较。
 
 ## 编译
 

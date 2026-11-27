@@ -89,8 +89,10 @@ func run(mode string, logger *slog.Logger) error {
 		return runMigrations(cfg)
 	case "board":
 		return runBoardCommand(cfg, os.Args[2:])
+	case "eval":
+		return runEval(cfg, os.Args[2:])
 	default:
-		return fmt.Errorf("usage: memory-recall-coin [mcp|serve|migrate|board|version]")
+		return fmt.Errorf("usage: memory-recall-coin [mcp|serve|migrate|board|eval|version]")
 	}
 }
 
