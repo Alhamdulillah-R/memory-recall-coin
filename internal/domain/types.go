@@ -250,18 +250,18 @@ type SearchResult struct {
 
 // SearchResponse contains fused results and channel diagnostics.
 type SearchResponse struct {
-	Results         []SearchResult `json:"results"`
-	Query           string         `json:"query"`
-	Namespace       string         `json:"namespace"`
-	NamespaceMatch  string         `json:"namespace_match"`
-	ScopeMode       string         `json:"scope_mode"`
-	DetailLevel     string         `json:"detail_level"`
-	SemanticEnabled bool           `json:"semantic_enabled"`
-	SemanticError   string         `json:"semantic_error,omitempty"`
-	DurationMS      int64          `json:"duration_ms"`
-	CandidateCounts map[string]int `json:"candidate_counts"`
+	Results         []SearchResult   `json:"results"`
+	Query           string           `json:"query"`
+	Namespace       string           `json:"namespace"`
+	NamespaceMatch  string           `json:"namespace_match"`
+	ScopeMode       string           `json:"scope_mode"`
+	DetailLevel     string           `json:"detail_level"`
+	SemanticEnabled bool             `json:"semantic_enabled"`
+	SemanticError   string           `json:"semantic_error,omitempty"`
+	DurationMS      int64            `json:"duration_ms"`
+	CandidateCounts map[string]int   `json:"candidate_counts"`
 	ChannelMS       map[string]int64 `json:"channel_ms,omitempty"`
-	NextCursor      string         `json:"next_cursor,omitempty"`
+	NextCursor      string           `json:"next_cursor,omitempty"`
 }
 
 // MemoryListItem is one memory returned by filter-only browsing.

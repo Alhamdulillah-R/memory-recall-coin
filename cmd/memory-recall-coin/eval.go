@@ -30,19 +30,19 @@ type evalCase struct {
 
 // evalHit 是一条返回结果和它的分数明细。
 type evalHit struct {
-	ID       string               `json:"id"`
-	Relevant bool                 `json:"relevant"`
+	ID       string                `json:"id"`
+	Relevant bool                  `json:"relevant"`
 	Score    domain.ScoreBreakdown `json:"score"`
 }
 
 // evalCaseResult 是一道题的作答结果。
 type evalCaseResult struct {
-	ID         string    `json:"id"`
-	Query      string    `json:"query"`
-	FirstRank  int       `json:"first_rank"`
-	Found      int       `json:"found"`
-	Relevant   int       `json:"relevant"`
-	TopIDs     []string  `json:"top_ids"`
+	ID         string           `json:"id"`
+	Query      string           `json:"query"`
+	FirstRank  int              `json:"first_rank"`
+	Found      int              `json:"found"`
+	Relevant   int              `json:"relevant"`
+	TopIDs     []string         `json:"top_ids"`
 	Hits       []evalHit        `json:"hits"`
 	DurationMS int64            `json:"duration_ms"`
 	ChannelMS  map[string]int64 `json:"channel_ms"`

@@ -34,8 +34,8 @@ const (
 	// 非 exact 结果的 relevance 压在这条线以下，exact 命中排在上面
 	exactRelevanceFloor = 0.8
 	maxEvidenceQuality  = 3.0
-	searchDefaultLimit = 10
-	listDefaultLimit   = 25
+	searchDefaultLimit  = 10
+	listDefaultLimit    = 25
 	// 正文裡標記推論的記號；帶這個記號的 memory 不能整條 confirmed
 	inferredMarker = "[inferred]"
 	// lexical 把 query 各詞用 OR 接起來，缺一個詞不再整條落選；排序交給 ts_rank_cd
