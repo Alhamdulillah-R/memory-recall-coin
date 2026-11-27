@@ -133,6 +133,36 @@ func (s *Store) resolveOptionalNamespaceSelector(
 	return s.resolveNamespaceSelector(ctx, namespace, sequence)
 }
 
+/**
+ * resolveMemoryNamespace 给按 ID 读取的接口用：没给 namespace 时按全局唯一的 memory id 查出它所在的 namespace。
+ */
+func (s *Store) resolveMemoryNamespace(
+	ctx context.Context,
+	namespace string,
+	sequence *int64,
+	memoryID string,
+) (string, error) {
+	if strings.TrimSpace(namespace) != "" || sequence != nil {
+		return s.resolveNamespaceSelector(ctx, namespace, sequence)
+	}
+	if strings.TrimSpace(memoryID) == "" {
+		return "", NewError(CodeInvalidArgument, "memory_id is required")
+	}
+
+	err := s.pool.QueryRow(ctx, `SELECT namespace FROM memories WHERE id = $1`, memoryID).Scan(&namespace)
+	if errorsIsNoRows(err) {
+		serviceErr := NewError(CodeNotFound, "memory not found")
+		serviceErr.Details = map[string]any{"memory_id": memoryID}
+
+		return "", serviceErr
+	}
+	if err != nil {
+		return "", WrapError(CodeInternal, "resolve memory namespace", err)
+	}
+
+	return namespace, nil
+}
+
 func assertNamespaceActive(ctx context.Context, tx pgx.Tx, namespace string) error {
 	if err := lockNamespaceCatalog(ctx, tx, false); err != nil {
 		return err

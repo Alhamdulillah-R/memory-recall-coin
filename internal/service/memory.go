@@ -493,7 +493,7 @@ func (s *Store) PatchMemory(ctx context.Context, input PatchMemoryInput) (domain
  * @return memory, or NOT_FOUND when hidden by lifecycle/TTL filters
  */
 func (s *Store) GetMemory(ctx context.Context, input GetMemoryInput) (domain.Memory, error) {
-	namespace, err := s.resolveNamespaceSelector(ctx, input.Namespace, input.NamespaceSequence)
+	namespace, err := s.resolveMemoryNamespace(ctx, input.Namespace, input.NamespaceSequence, input.ID)
 	if err != nil {
 		return domain.Memory{}, err
 	}
@@ -661,7 +661,7 @@ func (s *Store) DeleteMemory(ctx context.Context, input DeleteMemoryInput) (doma
  * @return revision page
  */
 func (s *Store) History(ctx context.Context, input HistoryInput) ([]domain.Revision, error) {
-	namespace, err := s.resolveNamespaceSelector(ctx, input.Namespace, input.NamespaceSequence)
+	namespace, err := s.resolveMemoryNamespace(ctx, input.Namespace, input.NamespaceSequence, input.ID)
 	if err != nil {
 		return nil, err
 	}

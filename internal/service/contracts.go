@@ -79,7 +79,7 @@ type AmendContent struct {
 
 // GetMemoryInput reads the current memory or a historical version.
 type GetMemoryInput struct {
-	Namespace         string                `json:"namespace,omitempty"`
+	Namespace         string                `json:"namespace,omitempty" jsonschema:"namespace path; optional, the memory_id alone is enough"`
 	NamespaceSequence *int64                `json:"namespace_sequence,omitempty"`
 	ID                string                `json:"memory_id"`
 	Version           *int64                `json:"version,omitempty"`
@@ -233,7 +233,7 @@ type DeleteMemoryInput struct {
 
 // HistoryInput lists immutable revisions for one memory.
 type HistoryInput struct {
-	Namespace         string                `json:"namespace,omitempty"`
+	Namespace         string                `json:"namespace,omitempty" jsonschema:"namespace path; optional, the memory_id alone is enough"`
 	NamespaceSequence *int64                `json:"namespace_sequence,omitempty"`
 	ID                string                `json:"memory_id"`
 	Limit             int                   `json:"limit,omitempty"`
