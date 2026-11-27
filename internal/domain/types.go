@@ -201,16 +201,16 @@ type Source struct {
 
 // ScoreBreakdown makes hybrid ranking inspectable by the caller.
 type ScoreBreakdown struct {
-	Exact        float64 `json:"exact"`
-	Substring    float64 `json:"substring"`
-	Lexical      float64 `json:"lexical"`
-	Semantic     float64 `json:"semantic"`
-	Confidence   float64 `json:"confidence"`
-	Evidence     float64 `json:"evidence"`
-	Locality     float64 `json:"locality"`
-	RRF          float64 `json:"rrf"`
+	Exact        float64 `json:"exact,omitempty"`
+	Substring    float64 `json:"substring,omitempty"`
+	Lexical      float64 `json:"lexical,omitempty"`
+	Semantic     float64 `json:"semantic,omitempty"`
+	Confidence   float64 `json:"confidence,omitempty"`
+	Evidence     float64 `json:"evidence,omitempty"`
+	Locality     float64 `json:"locality,omitempty"`
+	RRF          float64 `json:"rrf,omitempty"`
 	Relevance    float64 `json:"relevance"`
-	RankingBoost float64 `json:"ranking_boost"`
+	RankingBoost float64 `json:"ranking_boost,omitempty"`
 	Final        float64 `json:"final"`
 }
 
@@ -260,6 +260,7 @@ type SearchResponse struct {
 	SemanticError   string         `json:"semantic_error,omitempty"`
 	DurationMS      int64          `json:"duration_ms"`
 	CandidateCounts map[string]int `json:"candidate_counts"`
+	ChannelMS       map[string]int64 `json:"channel_ms,omitempty"`
 	NextCursor      string         `json:"next_cursor,omitempty"`
 }
 

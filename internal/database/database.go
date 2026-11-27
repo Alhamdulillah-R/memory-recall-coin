@@ -30,6 +30,8 @@ func Open(ctx context.Context, databaseURL string, registerVector bool) (*pgxpoo
 	poolConfig.MaxConnLifetime = 30 * time.Minute
 	poolConfig.MaxConnIdleTime = 5 * time.Minute
 	poolConfig.HealthCheckPeriod = 30 * time.Second
+	// substring 的模糊候选用 `<%` 走 trigram 索引，门槛跟着连接走
+	poolConfig.ConnConfig.RuntimeParams["pg_trgm.word_similarity_threshold"] = "0.3"
 	if registerVector {
 		poolConfig.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
 			return pgxvec.RegisterTypes(ctx, conn)

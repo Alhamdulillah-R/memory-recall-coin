@@ -19,24 +19,29 @@ import (
 )
 
 const (
-	rrfConstant    = 60.0
-	maxRRFScore    = (4.0 + 2.0 + 1.5 + 1.0) / (rrfConstant + 1.0)
+	rrfConstant = 60.0
+	// ranking boost 乘在 relevance 上，只在相关度相近时起作用
 	qualityWeight  = 0.03
 	localityWeight = 0.02
-	// pinned 只在相近相關度時把 memory 往前推，不能壓過明顯更相關的結果
-	pinnedWeight       = 0.03
-	relevanceWeight    = 1 - qualityWeight - localityWeight - pinnedWeight
-	maxEvidenceQuality = 3.0
+	pinnedWeight   = 0.03
+	// hybrid relevance 各路的权重
+	semanticRelevanceWeight  = 0.5
+	lexicalRelevanceWeight   = 0.3
+	substringRelevanceWeight = 0.2
+	// semantic cosine 线性映射到 0～1 的两端
+	semanticFloor   = 0.3
+	semanticCeiling = 0.8
+	// 非 exact 结果的 relevance 压在这条线以下，exact 命中排在上面
+	exactRelevanceFloor = 0.8
+	maxEvidenceQuality  = 3.0
 	searchDefaultLimit = 10
 	listDefaultLimit   = 25
 	// 正文裡標記推論的記號；帶這個記號的 memory 不能整條 confirmed
 	inferredMarker = "[inferred]"
-	// pg_trgm word_similarity 的候選門檻：query 只要有一段跟正文相近就進候選，再交給 RRF 排
-	wordSimilarityThreshold = "0.3"
 	// lexical 把 query 各詞用 OR 接起來，缺一個詞不再整條落選；排序交給 ts_rank_cd
-	lexicalQueryExpression = `to_tsquery('simple', replace(nullif(plainto_tsquery('simple', $1)::text, ''), '&', '|'))`
-	// 字面 substring 命中的 CASE 分數；低於它的是 word_similarity 的模糊命中
-	literalSubstringScore = 0.5
+	lexicalQueryExpression = `to_tsquery('simple', replace(nullif(plainto_tsquery('simple', coin_search_terms($1))::text, ''), '&', '|'))`
+	// query 切出来的全部 lexeme，lexical 用它算覆盖率
+	lexicalTermsExpression = `tsvector_to_array(to_tsvector('simple', coin_search_terms($1)))`
 )
 
 type searchCandidate struct {
@@ -77,6 +82,7 @@ type channelResult struct {
 	Name       string
 	Candidates []searchCandidate
 	Err        error
+	Duration   time.Duration
 }
 
 /**
@@ -102,6 +108,7 @@ func (s *Store) SearchMemory(ctx context.Context, input SearchMemoryInput) (doma
 
 	channels := selectedChannels(normalized.RetrievalMode)
 	results := make(chan channelResult, len(channels))
+	var queryVector *pgvector.Vector
 	var waitGroup sync.WaitGroup
 	for _, channel := range channels {
 		channel := channel
@@ -109,23 +116,31 @@ func (s *Store) SearchMemory(ctx context.Context, input SearchMemoryInput) (doma
 		go func() {
 			defer waitGroup.Done()
 
+			channelStartedAt := time.Now()
+			var candidates []searchCandidate
+			var queryErr error
 			if channel == "semantic" {
-				candidates, queryErr := s.semanticCandidates(ctx, normalized)
-				results <- channelResult{Name: channel, Candidates: candidates, Err: queryErr}
-				return
+				candidates, queryVector, queryErr = s.semanticCandidates(ctx, normalized)
+			} else {
+				candidates, queryErr = s.textCandidates(ctx, normalized, channel)
 			}
-
-			candidates, queryErr := s.textCandidates(ctx, normalized, channel)
-			results <- channelResult{Name: channel, Candidates: candidates, Err: queryErr}
+			results <- channelResult{
+				Name:       channel,
+				Candidates: candidates,
+				Err:        queryErr,
+				Duration:   time.Since(channelStartedAt),
+			}
 		}()
 	}
 	waitGroup.Wait()
 	close(results)
 
 	channelCandidates := make(map[string][]searchCandidate, len(channels))
+	channelDurations := make(map[string]int64, len(channels))
 	semanticError := ""
 	semanticEnabled := s.embedding != nil && s.embedding.Enabled()
 	for result := range results {
+		channelDurations[result.Name] = result.Duration.Milliseconds()
 		if result.Err != nil {
 			if result.Name == "semantic" && normalized.RetrievalMode == "hybrid" {
 				semanticError = result.Err.Error()
@@ -134,6 +149,13 @@ func (s *Store) SearchMemory(ctx context.Context, input SearchMemoryInput) (doma
 			return domain.SearchResponse{}, result.Err
 		}
 		channelCandidates[result.Name] = result.Candidates
+	}
+	if queryVector != nil && semanticError == "" {
+		backfillStartedAt := time.Now()
+		if err := s.backfillSemanticScores(ctx, channelCandidates, *queryVector); err != nil {
+			return domain.SearchResponse{}, err
+		}
+		channelDurations["semantic_backfill"] = time.Since(backfillStartedAt).Milliseconds()
 	}
 
 	fused := fuseCandidates(
@@ -167,6 +189,7 @@ func (s *Store) SearchMemory(ctx context.Context, input SearchMemoryInput) (doma
 		SemanticError:   semanticError,
 		DurationMS:      time.Since(startedAt).Milliseconds(),
 		CandidateCounts: counts,
+		ChannelMS:       channelDurations,
 	}, nil
 }
 
@@ -509,69 +532,176 @@ func (s *Store) textCandidates(ctx context.Context, input SearchMemoryInput, cha
 		}
 	}
 
+	// 两种 kind 各自已经截到 CandidateLimit，合并后不再截，否则 chunk 数量多会把 memory 挤掉
 	candidates := append(memoryCandidates, sourceCandidates...)
 	sortCandidatesByChannel(candidates, channel)
-	if len(candidates) > input.CandidateLimit {
-		candidates = candidates[:input.CandidateLimit]
-	}
 
 	return candidates, nil
 }
 
-func (s *Store) semanticCandidates(ctx context.Context, input SearchMemoryInput) ([]searchCandidate, error) {
+/**
+ * semanticCandidates 做向量近邻召回，同时把 query 向量交回去给其余候选补算 semantic 分。
+ */
+func (s *Store) semanticCandidates(
+	ctx context.Context,
+	input SearchMemoryInput,
+) ([]searchCandidate, *pgvector.Vector, error) {
 	if s.embedding == nil || !s.embedding.Enabled() {
-		return nil, NewError(CodeUnavailable, "semantic retrieval is disabled")
+		return nil, nil, NewError(CodeUnavailable, "semantic retrieval is disabled")
 	}
 	vector, err := s.embedding.EmbedQuery(ctx, input.Query)
 	if err != nil {
-		return nil, WrapError(CodeUnavailable, "generate query embedding", err)
+		return nil, nil, WrapError(CodeUnavailable, "generate query embedding", err)
 	}
 	if len(vector) != embedding.Dimensions {
-		return nil, NewError(CodeInternal, "embedding provider returned an invalid query vector")
+		return nil, nil, NewError(CodeInternal, "embedding provider returned an invalid query vector")
 	}
 	nonZero := false
 	for _, value := range vector {
 		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
-			return nil, NewError(CodeInternal, "embedding provider returned a non-finite query vector")
+			return nil, nil, NewError(CodeInternal, "embedding provider returned a non-finite query vector")
 		}
 		if value != 0 {
 			nonZero = true
 		}
 	}
 	if !nonZero {
-		return nil, NewError(CodeInternal, "embedding provider returned a zero query vector")
+		return nil, nil, NewError(CodeInternal, "embedding provider returned a zero query vector")
 	}
+	queryVector := pgvector.NewVector(vector)
 
 	memoryCandidates := make([]searchCandidate, 0)
 	if resultKindAllowed(input.Kinds, "memory") {
-		memoryCandidates, err = s.queryMemorySemantic(ctx, input, pgvector.NewVector(vector))
+		memoryCandidates, err = s.queryMemorySemantic(ctx, input, queryVector)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	sourceCandidates := make([]searchCandidate, 0)
 	if resultKindAllowed(input.Kinds, "source_chunk") {
-		sourceCandidates, err = s.querySourceSemantic(ctx, input, pgvector.NewVector(vector))
+		sourceCandidates, err = s.querySourceSemantic(ctx, input, queryVector)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	candidates := append(memoryCandidates, sourceCandidates...)
 	sortCandidatesByChannel(candidates, "semantic")
-	if len(candidates) > input.CandidateLimit {
-		candidates = candidates[:input.CandidateLimit]
+
+	return candidates, &queryVector, nil
+}
+
+/**
+ * backfillSemanticScores 给文字几路召回、但没进向量近邻前 N 的候选补算 cosine，让加权融合时每条都有 semantic 分。
+ */
+func (s *Store) backfillSemanticScores(
+	ctx context.Context,
+	channelCandidates map[string][]searchCandidate,
+	queryVector pgvector.Vector,
+) error {
+	scored := make(map[string]bool)
+	for _, candidate := range channelCandidates["semantic"] {
+		scored[candidateKey(candidate)] = true
 	}
 
-	return candidates, nil
+	memoryIDs := make([]string, 0)
+	chunkIDs := make([]string, 0)
+	for channel, candidates := range channelCandidates {
+		if channel == "semantic" {
+			continue
+		}
+		for _, candidate := range candidates {
+			key := candidateKey(candidate)
+			if scored[key] {
+				continue
+			}
+			scored[key] = true
+			if candidate.Result.Kind == "memory" {
+				memoryIDs = append(memoryIDs, candidate.Result.ID)
+			} else {
+				chunkIDs = append(chunkIDs, candidate.Result.ID)
+			}
+		}
+	}
+
+	scores := make(map[string]float64, len(memoryIDs)+len(chunkIDs))
+	if len(memoryIDs) > 0 {
+		if err := s.collectSemanticScores(ctx, scores, "memory", `
+			SELECT id, 1.0 - (embedding <=> $1)
+			FROM memories
+			WHERE id = ANY($2) AND embedding IS NOT NULL AND embedding_model = $3
+		`, queryVector, memoryIDs); err != nil {
+			return err
+		}
+	}
+	if len(chunkIDs) > 0 {
+		if err := s.collectSemanticScores(ctx, scores, "source_chunk", `
+			SELECT id, 1.0 - (embedding <=> $1)
+			FROM source_chunks
+			WHERE id = ANY($2) AND embedding IS NOT NULL AND embedding_model = $3
+		`, queryVector, chunkIDs); err != nil {
+			return err
+		}
+	}
+
+	for channel, candidates := range channelCandidates {
+		if channel == "semantic" {
+			continue
+		}
+		for index := range candidates {
+			score, exists := scores[candidates[index].Result.Kind+"\x00"+candidates[index].Result.ID]
+			if exists {
+				candidates[index].Result.Score.Semantic = finiteScore(score)
+			}
+		}
+	}
+
+	return nil
+}
+
+func (s *Store) collectSemanticScores(
+	ctx context.Context,
+	scores map[string]float64,
+	kind string,
+	query string,
+	queryVector pgvector.Vector,
+	ids []string,
+) error {
+	rows, err := s.pool.Query(ctx, query, queryVector, ids, s.embeddingProviderName)
+	if err != nil {
+		return WrapError(CodeInternal, "backfill "+kind+" semantic scores", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id string
+		var score float64
+		if err := rows.Scan(&id, &score); err != nil {
+			return WrapError(CodeInternal, "scan "+kind+" semantic score", err)
+		}
+		scores[kind+"\x00"+id] = score
+	}
+	if err := rows.Err(); err != nil {
+		return WrapError(CodeInternal, "read "+kind+" semantic scores", err)
+	}
+
+	return nil
 }
 
 func (s *Store) queryMemoryTextChannel(ctx context.Context, input SearchMemoryInput, channel string) ([]searchCandidate, error) {
 	args := []any{input.Query}
 	substringPatternPlaceholder := ""
+	tokensPlaceholder := ""
+	tokenPatternsPlaceholder := ""
 	if channel == "substring" {
 		args = append(args, "%"+escapeLikePattern(input.Query)+"%")
 		substringPatternPlaceholder = "$" + fmt.Sprint(len(args))
+
+		tokens := substringTokens(input.Query)
+		args = append(args, tokens)
+		tokensPlaceholder = "$" + fmt.Sprint(len(args))
+		args = append(args, likePatterns(tokens))
+		tokenPatternsPlaceholder = "$" + fmt.Sprint(len(args))
 	}
 	filters, args, err := buildMemoryFilters(input, "m", args)
 	if err != nil {
@@ -580,6 +710,7 @@ func (s *Store) queryMemoryTextChannel(ctx context.Context, input SearchMemoryIn
 	args = append(args, input.CandidateLimit)
 	limitPlaceholder := fmt.Sprintf("$%d", len(args))
 
+	weights := ""
 	var predicate string
 	var scoreExpression string
 	switch channel {
@@ -596,18 +727,23 @@ func (s *Store) queryMemoryTextChannel(ctx context.Context, input SearchMemoryIn
             WHEN lower($1) = ANY(m.tags) THEN 2.0
             ELSE 0.0 END`
 	case "substring":
-		predicate = `(m.search_text ILIKE ` + substringPatternPlaceholder + ` ESCAPE E'\\'
-            OR word_similarity($1, m.search_text) >= ` + wordSimilarityThreshold + `)`
-		scoreExpression = `greatest(similarity(m.search_text, $1), word_similarity($1, m.search_text),
-            CASE WHEN strpos(lower(m.search_text), lower($1)) > 0 THEN 0.5 ELSE 0 END)`
+		// 每个条件单独走 trigram 索引再 UNION，写成一个 OR 会让 planner 退回逐行算 word_similarity
+		predicate = `m.id IN (
+            SELECT id FROM memories WHERE search_text ILIKE ` + substringPatternPlaceholder + ` ESCAPE E'\\'
+            UNION SELECT id FROM memories WHERE search_text ILIKE ANY(` + tokenPatternsPlaceholder + `)
+            UNION SELECT id FROM memories WHERE $1 <% ` + memoryHeadExpression("memories") + `
+        )`
+		weights = substringWeightsExpression("memories", "search_text", tokensPlaceholder, tokenPatternsPlaceholder)
+		scoreExpression = substringScoreExpression("m.search_text", memoryHeadExpression("m"))
 	case "lexical":
 		predicate = `m.search_tsv @@ ` + lexicalQueryExpression
-		scoreExpression = `ts_rank_cd(m.search_tsv, ` + lexicalQueryExpression + `, 32)`
+		weights = lexicalWeightsExpression("memories")
+		scoreExpression = lexicalScoreExpression("m.search_tsv")
 	default:
 		return nil, NewError(CodeInternal, "unknown text channel")
 	}
 
-	query := `SELECT ` + memorySearchColumns(scoreExpression) + `
+	query := weights + `SELECT ` + memorySearchColumns(scoreExpression) + `
         FROM memories m
         WHERE ` + predicate + ` AND ` + filters + `
         ORDER BY channel_score DESC, m.updated_at DESC, m.id
@@ -634,9 +770,17 @@ func (s *Store) querySourceTextChannel(ctx context.Context, input SearchMemoryIn
 
 	args := []any{input.Query}
 	substringPatternPlaceholder := ""
+	tokensPlaceholder := ""
+	tokenPatternsPlaceholder := ""
 	if channel == "substring" {
 		args = append(args, "%"+escapeLikePattern(input.Query)+"%")
 		substringPatternPlaceholder = "$" + fmt.Sprint(len(args))
+
+		tokens := substringTokens(input.Query)
+		args = append(args, tokens)
+		tokensPlaceholder = "$" + fmt.Sprint(len(args))
+		args = append(args, likePatterns(tokens))
+		tokenPatternsPlaceholder = "$" + fmt.Sprint(len(args))
 	}
 	filters, args, err := buildSourceFilters(input, "s", args)
 	if err != nil {
@@ -645,6 +789,7 @@ func (s *Store) querySourceTextChannel(ctx context.Context, input SearchMemoryIn
 	args = append(args, input.CandidateLimit)
 	limitPlaceholder := fmt.Sprintf("$%d", len(args))
 
+	weights := ""
 	var predicate string
 	var scoreExpression string
 	switch channel {
@@ -658,21 +803,24 @@ func (s *Store) querySourceTextChannel(ctx context.Context, input SearchMemoryIn
             WHEN lower(c.content) = lower($1) THEN 3.0
             ELSE 0.0 END`
 	case "substring":
-		predicate = `(c.content ILIKE ` + substringPatternPlaceholder + ` ESCAPE E'\\'
-            OR s.original_absolute_path ILIKE ` + substringPatternPlaceholder + ` ESCAPE E'\\'
-            OR word_similarity($1, c.content) >= ` + wordSimilarityThreshold + `)`
-		scoreExpression = `greatest(similarity(c.content, $1), similarity(s.original_absolute_path, $1),
-            word_similarity($1, c.content),
-            CASE WHEN strpos(lower(c.content), lower($1)) > 0
-                OR strpos(lower(s.original_absolute_path), lower($1)) > 0 THEN 0.5 ELSE 0 END)`
+		predicate = `(c.id IN (
+                SELECT id FROM source_chunks WHERE content ILIKE ` + substringPatternPlaceholder + ` ESCAPE E'\\'
+                UNION SELECT id FROM source_chunks WHERE content ILIKE ANY(` + tokenPatternsPlaceholder + `)
+                UNION SELECT id FROM source_chunks WHERE $1 <% content
+            )
+            OR s.original_absolute_path ILIKE ` + substringPatternPlaceholder + ` ESCAPE E'\\')`
+		weights = substringWeightsExpression("source_chunks", "content", tokensPlaceholder, tokenPatternsPlaceholder)
+		scoreExpression = `greatest(` + substringScoreExpression("c.content", "c.content") + `,
+            ` + substringScoreExpression("s.original_absolute_path", "s.original_absolute_path") + `)`
 	case "lexical":
 		predicate = `c.search_tsv @@ ` + lexicalQueryExpression
-		scoreExpression = `ts_rank_cd(c.search_tsv, ` + lexicalQueryExpression + `, 32)`
+		weights = lexicalWeightsExpression("source_chunks")
+		scoreExpression = lexicalScoreExpression("c.search_tsv")
 	default:
 		return nil, NewError(CodeInternal, "unknown source text channel")
 	}
 
-	query := `SELECT ` + sourceSearchColumns(scoreExpression) + `
+	query := weights + `SELECT ` + sourceSearchColumns(scoreExpression) + `
         FROM source_chunks c
         JOIN sources s ON s.current_content_id = c.content_id
         WHERE ` + predicate + ` AND ` + filters + `
@@ -891,6 +1039,95 @@ func escapeLikePattern(value string) string {
 	return value
 }
 
+/**
+ * substringTokens 把 query 按空白切成词，单字词不参与覆盖率；切不出词时整串当一个词。
+ */
+func substringTokens(query string) []string {
+	tokens := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, field := range strings.Fields(query) {
+		token := strings.ToLower(field)
+		if utf8.RuneCountInString(token) < 2 || seen[token] {
+			continue
+		}
+		seen[token] = true
+		tokens = append(tokens, token)
+	}
+	if len(tokens) == 0 {
+		return []string{strings.ToLower(strings.TrimSpace(query))}
+	}
+
+	return tokens
+}
+
+func likePatterns(tokens []string) []string {
+	patterns := make([]string, len(tokens))
+	for index, token := range tokens {
+		patterns[index] = "%" + escapeLikePattern(token) + "%"
+	}
+
+	return patterns
+}
+
+/**
+ * substringWeightsExpression 生成 query_tokens CTE：每个查询词按它在整张表里的文档频率给 IDF 权重。
+ */
+func substringWeightsExpression(table, column, tokensPlaceholder, patternsPlaceholder string) string {
+	return `WITH query_tokens AS MATERIALIZED (
+            SELECT query_token.token,
+                ln(1 + (SELECT count(*) FROM ` + table + `)::double precision
+                    / (1 + (SELECT count(*) FROM ` + table + ` AS doc WHERE doc.` + column + ` ILIKE query_token.pattern))) AS weight
+            FROM unnest(` + tokensPlaceholder + `::text[], ` + patternsPlaceholder + `::text[]) AS query_token(token, pattern)
+        )
+        `
+}
+
+/**
+ * substringScoreExpression 给 substring 打分：整串命中 1，否则按命中词的 IDF 占比，再不行才看 fuzzyColumn 上的 word_similarity。
+ */
+func substringScoreExpression(column, fuzzyColumn string) string {
+	return `CASE WHEN strpos(lower(` + column + `), lower($1)) > 0 THEN 1.0
+            ELSE greatest(
+                0.9 * coalesce(
+                    (SELECT sum(weight) FROM query_tokens WHERE strpos(lower(` + column + `), token) > 0)
+                    / nullif((SELECT sum(weight) FROM query_tokens), 0),
+                    0
+                ),
+                0.5 * word_similarity($1, ` + fuzzyColumn + `)
+            ) END`
+}
+
+/**
+ * memoryHeadExpression 是 memory 的标题加摘要，和 memories_head_trgm_idx 的索引表达式一字不差。
+ */
+func memoryHeadExpression(alias string) string {
+	return `(coalesce(` + alias + `.title, '') || ' ' || coalesce(` + alias + `.summary, ''))`
+}
+
+/**
+ * lexicalWeightsExpression 生成 query_terms CTE：每个 lexeme 按它在整张表里的文档频率给 IDF 权重。
+ */
+func lexicalWeightsExpression(table string) string {
+	return `WITH query_terms AS MATERIALIZED (
+            SELECT term,
+                ln(1 + (SELECT count(*) FROM ` + table + `)::double precision
+                    / (1 + (SELECT count(*) FROM ` + table + ` AS doc WHERE doc.search_tsv @@ plainto_tsquery('simple', term)))) AS weight
+            FROM unnest(` + lexicalTermsExpression + `) AS term
+        )
+        `
+}
+
+/**
+ * lexicalScoreExpression 给 lexical 打分：主体是 query lexeme 按 IDF 加权的覆盖率，ts_rank_cd 只在同覆盖率内拉开差距。
+ */
+func lexicalScoreExpression(column string) string {
+	return `coalesce(
+                (SELECT sum(weight) FROM query_terms WHERE ` + column + ` @@ plainto_tsquery('simple', term))
+                / nullif((SELECT sum(weight) FROM query_terms), 0),
+                0
+            ) * (0.75 + 0.25 * ts_rank_cd(` + column + `, ` + lexicalQueryExpression + `, 32))`
+}
+
 func memorySearchColumns(scoreExpression string) string {
 	return `
         'memory'::text AS kind, m.id, m.id AS memory_id, coalesce(m.source_id, ''),
@@ -1026,9 +1263,7 @@ func fuseCandidates(
 		decorateSearchResult(result, caller, scopeMode, query)
 		result.Score.Relevance = retrievalRelevance(result.Score, retrievalMode)
 		result.Score.RankingBoost = rankingBoost(*result, scopeMode)
-		result.Score.Final = clampScore(
-			relevanceWeight*result.Score.Relevance + result.Score.RankingBoost,
-		)
+		result.Score.Final = clampScore(result.Score.Relevance * (1 + result.Score.RankingBoost))
 		candidates = append(candidates, *candidate)
 	}
 
@@ -1200,30 +1435,21 @@ func retrievalRelevance(score domain.ScoreBreakdown, retrievalMode string) float
 	}
 }
 
+/**
+ * hybridRelevance 把各路分数加权求和成 0～1 的相关度；exact 命中单独一档，排在所有非 exact 结果前面。
+ */
 func hybridRelevance(score domain.ScoreBreakdown) float64 {
-	agreement := clampScore(score.RRF / maxRRFScore)
-	exact := 0.0
+	semantic := clampScore((score.Semantic - semanticFloor) / (semanticCeiling - semanticFloor))
+	relevance := clampScore(
+		semanticRelevanceWeight*semantic +
+			lexicalRelevanceWeight*clampScore(score.Lexical) +
+			substringRelevanceWeight*clampScore(score.Substring),
+	)
 	if score.Exact > 0 {
-		exact = clampScore(score.Exact / 5.0)
-		// Hybrid 为 exact 保留独立 tier，且 exact strength 的相邻档位不会被 ranking boost 翻转。
-		return clampScore(0.45 + 0.55*exact)
+		return exactRelevanceFloor + (1-exactRelevanceFloor)*clampScore(score.Exact/5.0)
 	}
-	substring := 0.0
-	if score.Substring >= literalSubstringScore {
-		substring = 0.55 + 0.4*clampScore(score.Substring)
-	} else if score.Substring > 0 {
-		// 模糊命中放在 semantic 同一量級，不讓它壓過強 semantic
-		substring = 0.3 + 0.5*clampScore(score.Substring)
-	}
-	lexical := 0.0
-	if score.Lexical > 0 {
-		lexical = 0.5 + 0.45*clampScore(score.Lexical)
-	}
-	semantic := clampScore(score.Semantic)
 
-	bestChannel := max(exact, substring, lexical, semantic)
-
-	return clampScore(0.59*bestChannel + 0.01*agreement)
+	return exactRelevanceFloor * relevance
 }
 
 func rankingBoost(result domain.SearchResult, scopeMode string) float64 {
@@ -1310,6 +1536,11 @@ func applySearchDetail(results []domain.SearchResult, detailLevel string) {
 			results[index].Evidence = nil
 			results[index].SourcePath = ""
 			results[index].SourceRange = nil
+			// 分数明细只在 evidence / full 里给
+			results[index].Score = domain.ScoreBreakdown{
+				Relevance: results[index].Score.Relevance,
+				Final:     results[index].Score.Final,
+			}
 		}
 		if detailLevel == domain.SearchDetailIndex {
 			results[index].Snippet = ""
